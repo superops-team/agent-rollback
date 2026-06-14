@@ -9,9 +9,9 @@ import (
 
 // SelectiveRevertOptions configures a selective revert operation.
 type SelectiveRevertOptions struct {
-	OpID       string
-	Force      bool
-	DryRun     bool
+	OpID         string
+	Force        bool
+	DryRun       bool
 	CreateSafety bool // create a safety checkpoint before reverting
 }
 
@@ -41,6 +41,10 @@ func (s *Store) SelectiveRevert(opts SelectiveRevertOptions) (*SelectiveRevertRe
 	}
 
 	// Get the checkpoint that was created/restored by this operation
+	if op.Type != "checkpoint.created" && op.Type != "checkpoint.restored" {
+		return nil, fmt.Errorf("unsupported operation %s of type %s for selective revert", opts.OpID, op.Type)
+	}
+
 	checkpointID := op.Details.CheckpointID
 	if checkpointID == "" {
 		return nil, fmt.Errorf("operation %s has no associated checkpoint", opts.OpID)
@@ -58,13 +62,24 @@ func (s *Store) SelectiveRevert(opts SelectiveRevertOptions) (*SelectiveRevertRe
 		return nil, fmt.Errorf("list operations: %w", err)
 	}
 
-	var prevCheckpointID string
-	for _, o := range ops {
-		if o.ID == opts.OpID {
+	targetIndex := -1
+	for i := len(ops) - 1; i >= 0; i-- {
+		if ops[i].ID == opts.OpID {
+			targetIndex = i
 			break
 		}
-		if o.Type == "checkpoint.created" || o.Type == "checkpoint.restored" {
+	}
+
+	if targetIndex == -1 {
+		return nil, fmt.Errorf("operation %s not found in operation history", opts.OpID)
+	}
+
+	var prevCheckpointID string
+	for i := targetIndex + 1; i < len(ops); i++ {
+		o := ops[i]
+		if (o.Type == "checkpoint.created" || o.Type == "checkpoint.restored") && o.Details.CheckpointID != "" {
 			prevCheckpointID = o.Details.CheckpointID
+			break
 		}
 	}
 
@@ -99,6 +114,13 @@ func (s *Store) SelectiveRevert(opts SelectiveRevertOptions) (*SelectiveRevertRe
 	for _, d := range diffs {
 		currentEntry, exists := currentFiles[d.Path]
 		if !exists {
+			if d.After != nil {
+				result.Conflicts = append(result.Conflicts, d.Path+": missing-current-file")
+			}
+			continue
+		}
+		if d.After == nil {
+			result.Conflicts = append(result.Conflicts, d.Path+": unexpected-current-file")
 			continue
 		}
 

@@ -20,6 +20,16 @@ type WorkspaceFile struct {
 	Target string // symlink target
 }
 
+type fileEnumerator interface {
+	ListWorkspaceFiles(workspaceRoot string) ([]WorkspaceFile, error)
+}
+
+type defaultFileEnumerator struct{}
+
+func (defaultFileEnumerator) ListWorkspaceFiles(workspaceRoot string) ([]WorkspaceFile, error) {
+	return ListWorkspaceFiles(workspaceRoot)
+}
+
 // ListWorkspaceFiles enumerates all tracked files in the workspace.
 // It uses `git ls-files` when inside a Git repo, otherwise falls back to filesystem walk.
 func ListWorkspaceFiles(workspaceRoot string) ([]WorkspaceFile, error) {

@@ -12,8 +12,9 @@ A Go CLI (`agent-rollback`) and a Go library (`github.com/superops-team/agent-ro
 - **Git-aware scanning** — uses `git ls-files` in Git repos, falls back to filesystem walk
 - **State deduplication** — identical workspace states are not stored twice
 - **Atomic writes** — temp file + rename for crash safety
-- **Unified diff** — LCS-based line-level diff with context hunks
+- **Unified diff** — LCS-based line-level diff with context hunks; oversized, high-line-count, and binary files are summarized instead of expanded
 - **Selective revert** — revert a single operation's files without losing later unrelated edits
+- **Restore preflight** — validates checkpoint objects, paths, hashes, and symlink targets before destructive workspace changes
 - **Operation log** — append-only `ops.jsonl` for full audit trail
 - **Pin & Prune** — pin known-good checkpoints, auto-prune old ones with GC
 - **Path safety** — checkpoint ID validation prevents path traversal
@@ -85,6 +86,10 @@ agent-rollback diff cp-before cp-after --patch
 - `--store <dir>` — store directory (default: `.agent-rollback/`)
 - `--json` — output as JSON
 - `--yes` — skip confirmations
+
+### Diff Patch Guardrails
+
+`diff --patch` keeps patch generation bounded. Per file, unified patch output is generated only when both sides are text, at most 1 MiB, at most 20,000 lines, and within the internal LCS complexity guard. Files above those limits, or files detected as binary, are reported with a `Patch skipped ...` summary while other eligible files continue to emit normal unified diffs.
 
 ## Library Usage
 
@@ -194,6 +199,8 @@ summary := rollback.FormatDiffSummary(diffs)
 fmt.Println(summary)
 ```
 
+`Store.FullPatch(from, to)` applies the same patch guardrails used by the CLI: text files within 1 MiB, 20,000 lines, and the internal LCS complexity guard get context hunks; oversized, high-line-count, high-complexity, or binary files get skipped-patch summaries.
+
 ### Restoring Checkpoints
 
 ```go
@@ -204,6 +211,8 @@ manifest, err := store.RestoreCheckpoint("cp-123456-before-refactor-abcd")
 manifest, err := store.Undo(1)  // undo last 1 checkpoint
 manifest, err := store.Undo(3)  // undo last 3 checkpoints
 ```
+
+Restore validates the checkpoint before deleting, overwriting, or creating workspace files. Preflight failures include categories such as `missing-object`, `hash-mismatch`, `unsafe-path`, and `invalid-symlink`; failed preflight does not append a `checkpoint.restored` operation.
 
 ### Pinning and Pruning
 
@@ -267,6 +276,15 @@ if result.SafetyCP != nil {
 fmt.Printf("Files touched: %d, Conflicts: %d\n",
     len(result.FilesToTouch), len(result.Conflicts))
 ```
+
+Selective revert is supported for `checkpoint.created` and `checkpoint.restored` operations. It computes the touched files from the operation's real chronological predecessor, then refuses to apply by default if any touched file has changed or gone missing since that operation. Use `Force` only when overwriting those later edits is intentional.
+
+## Production Guidance
+
+- High-frequency automatic checkpoints are best suited to small and medium workspaces. On an Apple M3 Pro, the current benchmark suite measured small checkpoint creation at about 8.6 ms/op, medium at about 24.9 ms/op, and a 1000-file / ~100 MB workspace at about 599 ms/op.
+- Treat every-operation automatic checkpointing on 1000-file / ~100 MB workspaces as unsuitable by default unless you record target-platform benchmark evidence for that workflow.
+- Restore preflight reads checkpoint objects before writing the workspace. That adds I/O but prevents known-corrupt checkpoints from deleting or overwriting user files.
+- `diff --patch` is safe for normal text files, but it intentionally summarizes files above 1 MiB, above 20,000 lines, or above the internal LCS complexity guard to avoid unbounded memory growth.
 
 ### Working with File Content
 
@@ -365,6 +383,8 @@ fmt.Printf("Checkpoints: %d, Size: %s\n", count, formatBytes(size))
 
 ```bash
 go test ./rollback/ -v
+go test -race ./...
+go test ./benchmark -bench=. -benchmem -run '^$'
 ```
 
 ## License

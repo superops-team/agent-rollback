@@ -1,6 +1,8 @@
 package rollback
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -19,6 +21,11 @@ type CheckpointOptions struct {
 	ToolName string
 	Message  string
 	Dedupe   bool // skip if state is identical to latest checkpoint
+
+	// Session correlation fields (used by bingo integration).
+	SessionID  string
+	RunID      string
+	TurnNumber int
 }
 
 // CreateCheckpoint snapshots the current workspace and stores it as a checkpoint.
@@ -31,7 +38,7 @@ func (s *Store) CreateCheckpoint(opts CheckpointOptions) (*Manifest, error) {
 	}
 
 	// Enumerate workspace files
-	wsFiles, err := ListWorkspaceFiles(s.workspaceRoot)
+	wsFiles, err := s.listWorkspaceFiles()
 	if err != nil {
 		return nil, fmt.Errorf("list workspace files: %w", err)
 	}
@@ -89,12 +96,15 @@ func (s *Store) CreateCheckpoint(opts CheckpointOptions) (*Manifest, error) {
 		WorkspaceRoot: s.workspaceRoot,
 		StateHash:     stateHash,
 		Metadata: Metadata{
-			Label:    opts.Label,
-			Source:   opts.Source,
-			Phase:    opts.Phase,
-			Prompt:   opts.Prompt,
-			ToolName: opts.ToolName,
-			Message:  opts.Message,
+			Label:      opts.Label,
+			Source:     opts.Source,
+			Phase:      opts.Phase,
+			Prompt:     opts.Prompt,
+			ToolName:   opts.ToolName,
+			Message:    opts.Message,
+			SessionID:  opts.SessionID,
+			RunID:      opts.RunID,
+			TurnNumber: opts.TurnNumber,
 		},
 		Files: files,
 	}
@@ -263,9 +273,12 @@ func (s *Store) RestoreCheckpoint(id string) (*Manifest, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := s.preflightRestore(id, manifest); err != nil {
+		return nil, err
+	}
 
 	// Get current workspace files
-	currentFiles, err := ListWorkspaceFiles(s.workspaceRoot)
+	currentFiles, err := s.listWorkspaceFiles()
 	if err != nil {
 		return nil, fmt.Errorf("list current workspace files: %w", err)
 	}
@@ -274,7 +287,7 @@ func (s *Store) RestoreCheckpoint(id string) (*Manifest, error) {
 	for _, cf := range currentFiles {
 		if _, exists := manifest.Files[cf.Path]; !exists {
 			if err := DeleteFile(s.workspaceRoot, cf.Path); err != nil {
-				return nil, fmt.Errorf("delete file %s: %w", cf.Path, err)
+				return nil, fmt.Errorf("write-failed: delete file %s: %w", cf.Path, err)
 			}
 		}
 	}
@@ -287,11 +300,11 @@ func (s *Store) RestoreCheckpoint(id string) (*Manifest, error) {
 				return nil, fmt.Errorf("read object for %s: %w", path, err)
 			}
 			if err := WriteFile(s.workspaceRoot, path, data, os.FileMode(entry.Mode)); err != nil {
-				return nil, fmt.Errorf("restore file %s: %w", path, err)
+				return nil, fmt.Errorf("write-failed: restore file %s: %w", path, err)
 			}
 		} else if entry.Type == "symlink" {
 			if err := CreateSymlink(s.workspaceRoot, path, entry.Target); err != nil {
-				return nil, fmt.Errorf("restore symlink %s: %w", path, err)
+				return nil, fmt.Errorf("write-failed: restore symlink %s: %w", path, err)
 			}
 		}
 	}
@@ -307,6 +320,56 @@ func (s *Store) RestoreCheckpoint(id string) (*Manifest, error) {
 	})
 
 	return manifest, nil
+}
+
+func (s *Store) listWorkspaceFiles() ([]WorkspaceFile, error) {
+	enumerator := s.enumerator
+	if enumerator == nil {
+		enumerator = defaultFileEnumerator{}
+	}
+	return enumerator.ListWorkspaceFiles(s.workspaceRoot)
+}
+
+func (s *Store) preflightRestore(id string, manifest *Manifest) error {
+	if err := RequireSafeCheckpointID(id); err != nil {
+		return fmt.Errorf("invalid-checkpoint-id: %w", err)
+	}
+	if manifest == nil {
+		return fmt.Errorf("invalid-manifest: checkpoint %s has nil manifest", id)
+	}
+	if manifest.SchemaVersion != SchemaVersion {
+		return fmt.Errorf("unsupported-manifest-version: checkpoint %s has schema version %d", id, manifest.SchemaVersion)
+	}
+	if manifest.Files == nil {
+		return fmt.Errorf("invalid-manifest: checkpoint %s has nil files", id)
+	}
+	for path, entry := range manifest.Files {
+		if _, err := ResolveWorkspacePath(s.workspaceRoot, path); err != nil {
+			return fmt.Errorf("unsafe-path: %s: %w", path, err)
+		}
+		switch entry.Type {
+		case "file":
+			if entry.SHA256 == "" {
+				return fmt.Errorf("invalid-file-entry: %s has empty object hash", path)
+			}
+			data, err := s.ReadObject(entry.SHA256)
+			if err != nil {
+				return fmt.Errorf("missing-object: %s for %s: %w", entry.SHA256, path, err)
+			}
+			actual := sha256.Sum256(data)
+			actualHash := hex.EncodeToString(actual[:])
+			if actualHash != entry.SHA256 {
+				return fmt.Errorf("hash-mismatch: %s for %s: got %s", entry.SHA256, path, actualHash)
+			}
+		case "symlink":
+			if entry.Target == "" {
+				return fmt.Errorf("invalid-symlink: %s has empty target", path)
+			}
+		default:
+			return fmt.Errorf("invalid-file-entry: %s has unsupported type %q", path, entry.Type)
+		}
+	}
+	return nil
 }
 
 // DiffCheckpoints computes the diff between two checkpoints.
@@ -395,61 +458,32 @@ func (s *Store) PruneCheckpoints(opts PruneOptions) ([]string, error) {
 	var toDelete []string
 	now := time.Now()
 
-	for _, cp := range checkpoints {
-		// Protect pinned checkpoints
-		if opts.KeepPinned && cp.Metadata.Pinned {
-			continue
+	protected := make(map[string]bool)
+	if opts.KeepLast > 0 {
+		keepLast := opts.KeepLast
+		if keepLast > len(checkpoints) {
+			keepLast = len(checkpoints)
 		}
-
-		// Protect last N checkpoints
-		if opts.KeepLast > 0 && len(toDelete) < len(checkpoints)-opts.KeepLast {
-			// This checkpoint is within the "keep" window
-			// We need to check its position
-		}
-
-		// Check age
-		if opts.OlderThan > 0 {
-			age := now.Sub(cp.CreatedAt)
-			if age <= opts.OlderThan {
-				continue
-			}
+		for i := 0; i < keepLast; i++ {
+			protected[checkpoints[i].ID] = true
 		}
 	}
 
-	// Re-evaluate with keepLast
-	if opts.KeepLast > 0 && opts.KeepLast < len(checkpoints) {
-		// Keep the newest N
-		protected := make(map[string]bool)
-		for i := 0; i < opts.KeepLast; i++ {
-			protected[checkpoints[i].ID] = true
+	shouldDelete := func(cp *Manifest) bool {
+		if protected[cp.ID] {
+			return false
 		}
+		if opts.KeepPinned && cp.Metadata.Pinned {
+			return false
+		}
+		if opts.OlderThan > 0 && now.Sub(cp.CreatedAt) <= opts.OlderThan {
+			return false
+		}
+		return true
+	}
 
-		for _, cp := range checkpoints {
-			if protected[cp.ID] {
-				continue
-			}
-			if opts.KeepPinned && cp.Metadata.Pinned {
-				continue
-			}
-			if opts.OlderThan > 0 {
-				age := now.Sub(cp.CreatedAt)
-				if age <= opts.OlderThan {
-					continue
-				}
-			}
-			toDelete = append(toDelete, cp.ID)
-		}
-	} else {
-		for _, cp := range checkpoints {
-			if opts.KeepPinned && cp.Metadata.Pinned {
-				continue
-			}
-			if opts.OlderThan > 0 {
-				age := now.Sub(cp.CreatedAt)
-				if age <= opts.OlderThan {
-					continue
-				}
-			}
+	for _, cp := range checkpoints {
+		if shouldDelete(cp) {
 			toDelete = append(toDelete, cp.ID)
 		}
 	}
@@ -677,4 +711,43 @@ func formatDuration(d time.Duration) string {
 		return fmt.Sprintf("%.1f hr ago", d.Hours())
 	}
 	return fmt.Sprintf("%.1f days ago", d.Hours()/24)
+}
+
+// ListCheckpointsBySession returns checkpoints filtered by Metadata.SessionID.
+// Checkpoints without a SessionID are excluded from the result.
+func (s *Store) ListCheckpointsBySession(sessionID string) ([]*Manifest, error) {
+	all, err := s.ListCheckpoints()
+	if err != nil {
+		return nil, err
+	}
+	var filtered []*Manifest
+	for _, cp := range all {
+		if cp.Metadata.SessionID == sessionID {
+			filtered = append(filtered, cp)
+		}
+	}
+	return filtered, nil
+}
+
+// DeleteCheckpointsBySession deletes all checkpoint manifests matching the given sessionID.
+// Returns the number of deleted checkpoints. Checkpoints without a SessionID are not affected.
+func (s *Store) DeleteCheckpointsBySession(sessionID string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	all, err := s.listCheckpointsNoLock()
+	if err != nil {
+		return 0, err
+	}
+
+	var deleted int
+	for _, cp := range all {
+		if cp.Metadata.SessionID == sessionID {
+			if err := s.DeleteCheckpoint(cp.ID); err != nil {
+				return deleted, fmt.Errorf("delete checkpoint %s: %w", cp.ID, err)
+			}
+			deleted++
+		}
+	}
+	return deleted, nil
 }

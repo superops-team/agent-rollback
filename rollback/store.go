@@ -69,6 +69,11 @@ type Metadata struct {
 	Prompt   string `json:"prompt,omitempty"`
 	ToolName string `json:"toolName,omitempty"`
 	Message  string `json:"message,omitempty"`
+
+	// Session correlation (used by bingo integration).
+	SessionID  string `json:"sessionId,omitempty"`
+	RunID      string `json:"runId,omitempty"`
+	TurnNumber int    `json:"turnNumber,omitempty"`
 }
 
 // Manifest represents a checkpoint manifest.
@@ -94,6 +99,7 @@ type DiffEntry struct {
 type Store struct {
 	workspaceRoot string
 	storeRoot     string
+	enumerator   fileEnumerator
 	mu            sync.Mutex
 }
 
@@ -102,6 +108,7 @@ func NewStore(workspaceRoot, storeRoot string) *Store {
 	return &Store{
 		workspaceRoot: filepath.Clean(workspaceRoot),
 		storeRoot:     filepath.Clean(storeRoot),
+		enumerator:   defaultFileEnumerator{},
 	}
 }
 

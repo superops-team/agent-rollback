@@ -7,6 +7,12 @@ import (
 	"strings"
 )
 
+const (
+	maxPatchBytes      = 1024 * 1024
+	maxPatchLines      = 20000
+	maxPatchComplexity = 2_000_000
+)
+
 // Hunk represents a single hunk in a unified diff.
 type Hunk struct {
 	OldStart int
@@ -65,7 +71,40 @@ func (s *Store) FileDiff(oldPath, newPath string, oldEntry, newEntry *FileEntry)
 		}
 	}
 
+	if reason := patchSkipReason(oldData, newData); reason != "" {
+		return fmt.Sprintf("Patch skipped for %s: %s\n", newPath, reason)
+	}
+
 	return UnifiedDiff(oldPath, newPath, oldData, newData)
+}
+
+func patchSkipReason(oldData, newData []byte) string {
+	if len(oldData) > maxPatchBytes || len(newData) > maxPatchBytes {
+		return "exceeds maxPatchBytes"
+	}
+	oldLineCount := countLines(oldData)
+	newLineCount := countLines(newData)
+	if oldLineCount > maxPatchLines || newLineCount > maxPatchLines {
+		return "exceeds maxPatchLines"
+	}
+	if oldLineCount*newLineCount > maxPatchComplexity {
+		return "exceeds maxPatchComplexity"
+	}
+	if IsBinary(oldData) || IsBinary(newData) {
+		return "binary patch output is not supported"
+	}
+	return ""
+}
+
+func countLines(data []byte) int {
+	if len(data) == 0 {
+		return 0
+	}
+	lines := bytes.Count(data, []byte{'\n'})
+	if data[len(data)-1] != '\n' {
+		lines++
+	}
+	return lines
 }
 
 // FullPatch generates a full unified diff patch for all changes between two checkpoints.

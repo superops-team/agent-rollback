@@ -178,9 +178,9 @@ func runInit(store *rollback.Store, args []string, outputJSON bool) {
 	}
 
 	result := map[string]interface{}{
-		"status":     "initialized",
-		"storeRoot":  store.StoreRoot(),
-		"workspace":  store.WorkspaceRoot(),
+		"status":    "initialized",
+		"storeRoot": store.StoreRoot(),
+		"workspace": store.WorkspaceRoot(),
 	}
 
 	output(result, outputJSON, "Store initialized at %s", store.StoreRoot())
@@ -236,22 +236,10 @@ func runShow(store *rollback.Store, args []string, outputJSON bool) {
 }
 
 func runDiff(store *rollback.Store, args []string, outputJSON bool) {
-	if len(args) < 1 {
+	fromID, toID, showPatch, err := parseDiffArgs(args)
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: <from-id> required, [to-id] optional\n")
 		os.Exit(1)
-	}
-
-	fromID := args[0]
-	var toID string
-	if len(args) > 1 {
-		toID = args[1]
-	}
-
-	showPatch := false
-	for _, a := range args {
-		if a == "--patch" || a == "-p" {
-			showPatch = true
-		}
 	}
 
 	diffs, err := store.DiffCheckpoints(fromID, toID)
@@ -337,11 +325,44 @@ func runRevert(store *rollback.Store, args []string, outputJSON, skipConfirm boo
 	}
 
 	output(map[string]interface{}{
-		"status":         "restored",
-		"checkpointId":   manifest.ID,
-		"filesRestored":  len(manifest.Files),
-		"safetyCheckpoint": safetyCP.ID,
+		"status":           "restored",
+		"checkpointId":     manifest.ID,
+		"filesRestored":    len(manifest.Files),
+		"safetyCheckpoint": safetyCheckpointID(safetyCP),
 	}, outputJSON, "Restored to checkpoint %s (%d files)", manifest.ID, len(manifest.Files))
+}
+
+func parseDiffArgs(args []string) (string, string, bool, error) {
+	var positional []string
+	showPatch := false
+	for _, arg := range args {
+		switch arg {
+		case "--patch", "-p":
+			showPatch = true
+		default:
+			positional = append(positional, arg)
+		}
+	}
+
+	if len(positional) < 1 {
+		return "", "", false, fmt.Errorf("from checkpoint required")
+	}
+	if len(positional) > 2 {
+		return "", "", false, fmt.Errorf("too many checkpoint arguments")
+	}
+
+	toID := ""
+	if len(positional) == 2 {
+		toID = positional[1]
+	}
+	return positional[0], toID, showPatch, nil
+}
+
+func safetyCheckpointID(manifest *rollback.Manifest) string {
+	if manifest == nil {
+		return ""
+	}
+	return manifest.ID
 }
 
 func runUndo(store *rollback.Store, args []string, outputJSON, skipConfirm bool) {
@@ -370,7 +391,7 @@ func runUndo(store *rollback.Store, args []string, outputJSON, skipConfirm bool)
 	}
 
 	output(map[string]interface{}{
-		"status":       "undone",
+		"status":        "undone",
 		"count":         count,
 		"restoredTo":    manifest.ID,
 		"filesRestored": len(manifest.Files),
@@ -476,9 +497,9 @@ func runPrune(store *rollback.Store, args []string, outputJSON, skipConfirm bool
 	deleted, bytes, _ := store.CollectGarbage()
 
 	output(map[string]interface{}{
-		"status":       "pruned",
-		"checkpoints":  len(toDelete),
-		"objectsGC":    deleted,
+		"status":         "pruned",
+		"checkpoints":    len(toDelete),
+		"objectsGC":      deleted,
 		"bytesReclaimed": bytes,
 	}, outputJSON, "Pruned %d checkpoint(s), GC removed %d objects (%d bytes)",
 		len(toDelete), deleted, bytes)
@@ -574,7 +595,7 @@ func runGC(store *rollback.Store, outputJSON bool) {
 	}
 
 	output(map[string]interface{}{
-		"status":       "gc-complete",
+		"status":         "gc-complete",
 		"objectsDeleted": deleted,
 		"bytesReclaimed": bytes,
 	}, outputJSON, "GC: removed %d objects (%d bytes)", deleted, bytes)
@@ -586,9 +607,9 @@ func runInfo(store *rollback.Store, outputJSON bool) {
 
 	result := map[string]interface{}{
 		"workspaceRoot": store.WorkspaceRoot(),
-		"storeRoot":    store.StoreRoot(),
-		"checkpoints":  count,
-		"storeSize":    size,
+		"storeRoot":     store.StoreRoot(),
+		"checkpoints":   count,
+		"storeSize":     size,
 	}
 
 	output(result, outputJSON, "Store: %s | Checkpoints: %d | Size: %s",
